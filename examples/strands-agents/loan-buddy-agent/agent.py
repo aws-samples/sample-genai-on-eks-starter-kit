@@ -11,15 +11,16 @@ Instead of LangChain/LangGraph + LiteLLM + Langfuse, it uses:
 
 Request path:
   client ── POST /api/process_credit_application_with_upload (image) ──▶ this agent
-     agent ──▶ Kong /loan-strands (key-auth) ──(ai-proxy)──▶ Bedrock Claude Sonnet 5.5
+     agent ──▶ Kong AI Gateway /loan-strands (api-key) ──▶ Bedrock Claude Sonnet 5.5
      agent ──▶ MCP tools (SSE)  extract / validate address / validate employment
      agent ──▶ OpenTelemetry (global provider = Arize AX)  project 'loan-strands'
 
 Env:
   # LLM via Kong (required)
-  KONG_BASE_URL       e.g. http://proxy1.kong.svc.cluster.local/loan-strands  (no trailing /v1)
+  KONG_BASE_URL       e.g. http://kong-aws-dp-ingress.kong.svc.cluster.local:8000/loan-strands
+                      (no trailing /v1)
   KONG_API_KEY        the Kong consumer key sent as the 'apikey' header (required, no default)
-  KONG_MODEL_ID       OpenAI-compat model id string (default: openai/bedrock-claude)
+  KONG_MODEL_ID       openai/<AIGatewayModel name>  (default: openai/loan-strands)
   # Arize AX (optional; tracing disabled if unset)
   ARIZE_API_KEY, ARIZE_SPACE_ID   (Service key + Space ID)
   ARIZE_PROJECT_NAME  (default: loan-strands)
@@ -103,26 +104,31 @@ import uvicorn
 from fastapi import FastAPI, UploadFile, File, Form, Request
 from utils import store_object, encode_image, generate_256_bit_hex_key
 
-# --- 3. Model: Bedrock via Kong /loan-strands --------------------------------
-# LiteLLMModel treats the Kong route as an OpenAI-compatible endpoint. Kong's
-# ai-proxy translates to Bedrock and (allow_override=false) injects the model,
-# so KONG_MODEL_ID is just the OpenAI-compat routing string.
+# --- 3. Model: Bedrock via Kong AI Gateway /loan-strands ---------------------
+# LiteLLMModel treats the Kong route as an OpenAI-compatible endpoint. Kong AI
+# Gateway translates to Bedrock and selects the upstream target itself, so the
+# agent never names a Bedrock model.
 # Cluster-internal Service DNS: the agent and Kong run in the same cluster, so
 # this traffic never needs to leave it (and Kong must not be published -- its
-# proxy holds an AWS credential for Bedrock).
-KONG_BASE_URL = os.environ.get("KONG_BASE_URL", "http://proxy1.kong.svc.cluster.local/loan-strands")
-# No default: a credential baked into this repo is a credential everyone has.
-# The deployment injects the live key read from the KongCredentialAPIKey.
-KONG_API_KEY = os.environ.get("KONG_API_KEY", "")
-# Must be the EXACT model the Kong ai-proxy route pins (allow_override=false),
-# openai/-prefixed so litellm treats Kong as an OpenAI-compatible endpoint.
-KONG_MODEL_ID = os.environ.get(
-    "KONG_MODEL_ID", "openai/global.anthropic.claude-sonnet-5-5"
+# data plane holds an AWS credential for Bedrock).
+KONG_BASE_URL = os.environ.get(
+    "KONG_BASE_URL",
+    "http://kong-aws-dp-ingress.kong.svc.cluster.local:8000/loan-strands",
 )
+# No default: a credential baked into this repo is a credential everyone has.
+# The deployment injects the live key read from the AIGatewayConsumerCredential.
+KONG_API_KEY = os.environ.get("KONG_API_KEY", "")
+# The AIGatewayModel NAME, openai/-prefixed so litellm treats Kong as an
+# OpenAI-compatible endpoint. litellm strips the prefix and sends the remainder
+# as the request body's `model` field, which is exactly what the model's
+# `config.route.model.values` selector matches on. Sending a Bedrock model id
+# here matches no target, and the gateway answers HTTP 503 "name resolution
+# failed" from its placeholder upstream -- with nothing in any log to explain it.
+KONG_MODEL_ID = os.environ.get("KONG_MODEL_ID", "openai/loan-strands")
 
 
 def _sanitize_for_kong(messages):
-    """Make Strands' OpenAI-format messages digestible by Kong's ai-proxy -> Bedrock.
+    """Make Strands' OpenAI-format messages digestible by Kong AI Gateway -> Bedrock.
 
     Two message shapes that Strands emits are rejected by Kong's OpenAI->Bedrock
     translation (both reproduced live against the /loan-strands route):
@@ -159,7 +165,7 @@ def _sanitize_for_kong(messages):
 def _split_parallel_tool_calls(messages):
     """Split any PARALLEL tool-call turn into sequential single-tool turns.
 
-    Kong's ai-proxy (Operator 2.x / kong-gateway 3.x) does not correctly translate an
+    Kong's OpenAI->Bedrock translation does not correctly translate an
     assistant turn that carries MULTIPLE ``tool_calls`` (it fails to group the parallel
     tool-results into a single Bedrock Converse ``user`` turn) → Bedrock rejects the
     request with "request body doesn't contain valid inputs". Claude Sonnet 5.5 emits
@@ -198,7 +204,7 @@ def _split_parallel_tool_calls(messages):
 
 
 class KongLiteLLMModel(LiteLLMModel):
-    """LiteLLMModel that post-processes the request so Kong's ai-proxy accepts it.
+    """LiteLLMModel that post-processes the request so Kong AI Gateway accepts it.
 
     See ``_sanitize_for_kong`` (system-message / empty-text fixes) and
     ``_split_parallel_tool_calls`` (parallel tool-call fix) for the Strands-vs-Kong
@@ -228,7 +234,7 @@ def _build_model(api_key: str = KONG_API_KEY) -> KongLiteLLMModel:
         params={
             "max_tokens": 5000,
             "temperature": 0,
-            # Force ONE tool call per turn. Kong's ai-proxy (Operator 2.x / kong-gateway
+            # Force ONE tool call per turn. Kong's OpenAI->Bedrock translation
             # 3.x) does not correctly group the tool-results of a PARALLEL tool-call turn
             # into a single Bedrock Converse user turn, so a multi-tool assistant turn ->
             # "request body doesn't contain valid inputs". Sequential calls (1 toolUse ->

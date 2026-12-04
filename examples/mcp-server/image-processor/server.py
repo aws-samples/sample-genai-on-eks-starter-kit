@@ -7,11 +7,11 @@ call is sent to **Amazon Bedrock's Converse API through the Kong AI Gateway** us
 Kong's native pass-through (`llm_format: bedrock`) instead of the OpenAI-format
 LiteLLM call.
 
-Why: Kong's OpenAI-format path (`ai-proxy` / `ai-proxy-advanced` with the default
-`llm_format: openai`) does NOT translate an OpenAI `image_url` block into a Bedrock
-`image` block, so multimodal image input fails. Kong's **native** path DOES support
-it: we send a native Bedrock Converse payload (with a real `image` block) to the
-`/converse` endpoint of a `llm_format: bedrock` route, and Kong signs to Bedrock with
+Why: Kong's OpenAI-format path (an AIGatewayModel with `formats: [{type: openai}]`)
+does NOT translate an OpenAI `image_url` block into a Bedrock `image` block, so
+multimodal image input fails. Kong's **native** path DOES support it: we send a
+native Bedrock Converse payload (with a real `image` block) to the `/converse`
+endpoint of a `formats: [{type: bedrock}]` model, and Kong signs to Bedrock with
 the DataPlane's IAM role (no AWS keys, no LiteLLM key).
 
 Env:
@@ -49,36 +49,85 @@ logger = logging.getLogger(__name__)
 KONG_VISION_URL = os.environ.get("KONG_VISION_URL", "").rstrip("/")
 
 
-def _kong_vision(system_prompt: str, user_prompt: str, base64_image: str,
-                 max_tokens: int = 8000, temperature: float = 0.1) -> str:
-    """Call Bedrock's Converse API THROUGH Kong (native pass-through, llm_format: bedrock).
+def _converse_text(message: dict) -> str:
+    """Return the assistant text from a Bedrock Converse `output.message`.
 
-    The image is sent as a native Bedrock `image` content block (base64 JPEG bytes),
-    NOT an OpenAI `image_url` — that is the shape Kong forwards unchanged to Bedrock's
-    /converse. Returns the assistant's text.
+    Converse returns a LIST of content blocks and the text is not guaranteed to
+    be first. Reasoning-capable models (for example Claude Sonnet 4.5+) prepend a
+    `reasoningContent` block, so indexing `content[0]["text"]` raises KeyError
+    against exactly the models this reference architecture targets. Scan for the
+    first block that carries text instead, and ignore block kinds we do not
+    consume (`reasoningContent`, `toolUse`, ...).
+    """
+    blocks = (message or {}).get("content") or []
+    for block in blocks:
+        text = block.get("text")
+        if text:
+            return text
+    kinds = [k for b in blocks for k in b.keys()]
+    raise RuntimeError(
+        "Bedrock Converse returned no text block; "
+        f"got block kinds {kinds or '[]'}"
+    )
+
+
+def _kong_vision(system_prompt: str, user_prompt: str, base64_image: str,
+                 max_tokens: int = 8000, temperature: float | None = None,
+                 image_format: str = "jpeg") -> str:
+    """Call Bedrock's Converse API THROUGH Kong (native pass-through, formats: bedrock).
+
+    The image is sent as a native Bedrock `image` content block (base64 bytes),
+    NOT an OpenAI `image_url` — that is the shape Kong forwards unchanged to
+    Bedrock's /converse. Returns the assistant's text.
+
+    `temperature` defaults to None, i.e. the field is omitted and the model's own
+    default applies. Do not set it blindly: Kong AI Gateway's `formats: bedrock`
+    is a literal pass-through, so an unsupported sampling parameter reaches
+    Bedrock and is rejected outright -- Claude Sonnet 5.5, for instance, answers
+    `temperature may only be set to 1 when thinking is enabled` with HTTP 400.
+    Extraction and validation want deterministic output anyway, which the model
+    default already gives.
+
+    `image_format` must match the bytes produced by
+    `utils.encode_image_from_bytes`, which re-encodes every upload as JPEG.
     """
     if not KONG_VISION_URL:
         raise RuntimeError("KONG_VISION_URL is not set")
+    inference_config = {"maxTokens": max_tokens}
+    if temperature is not None:
+        inference_config["temperature"] = temperature
     payload = {
         "system": [{"text": system_prompt}],
         "messages": [{
             "role": "user",
             "content": [
                 {"text": user_prompt},
-                {"image": {"format": "jpeg", "source": {"bytes": base64_image}}},
+                {"image": {"format": image_format, "source": {"bytes": base64_image}}},
             ],
         }],
-        "inferenceConfig": {"maxTokens": max_tokens, "temperature": temperature},
+        "inferenceConfig": inference_config,
     }
     req = urllib.request.Request(
         f"{KONG_VISION_URL}/converse",
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read())
-    # Bedrock Converse response: output.message.content[].text
-    return data["output"]["message"]["content"][0]["text"]
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        # Surface the gateway/Bedrock message. Without this the caller only sees
+        # "HTTP Error 400: Bad Request", which hides the actual cause.
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:500]
+        except Exception:  # pragma: no cover - best effort only
+            pass
+        raise RuntimeError(
+            f"Kong vision call failed: HTTP {exc.code} {exc.reason}"
+            + (f" -- {detail}" if detail else "")
+        ) from exc
+    return _converse_text(data.get("output", {}).get("message", {}))
 
 
 @mcp.tool(
