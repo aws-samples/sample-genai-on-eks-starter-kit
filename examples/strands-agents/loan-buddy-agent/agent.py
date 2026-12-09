@@ -233,6 +233,17 @@ def _build_model(api_key: str = KONG_API_KEY) -> KongLiteLLMModel:
         model_id=KONG_MODEL_ID,
         params={
             "max_tokens": 5000,
+            # temperature IS accepted on this route, unlike the native pass-through
+            # route the image-processor MCP server uses. This path is LiteLLM ->
+            # openai/loan-strands -> Kong's OpenAI->Bedrock TRANSLATION, which does
+            # not forward the field to a thinking-enabled request, so Claude's
+            # "temperature may only be set to 1 when thinking is enabled" never
+            # fires. Measured on a live event (2026-12-09): the same prompt with
+            # and without temperature: 0 both returned HTTP 200 from
+            # global.anthropic.claude-sonnet-5-5 through /loan-strands/v1. Keep it
+            # -- extraction and validation want deterministic output. Do NOT copy
+            # it into a `formats: bedrock` pass-through call; see _kong_vision in
+            # examples/mcp-server/image-processor/server.py.
             "temperature": 0,
             # Force ONE tool call per turn. Kong's OpenAI->Bedrock translation
             # 3.x) does not correctly group the tool-results of a PARALLEL tool-call turn

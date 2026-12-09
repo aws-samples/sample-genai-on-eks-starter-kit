@@ -168,6 +168,10 @@ export async function install() {
     try {
       // apiKey is a {type, value} object, so the jsonpath must end in .value --
       // reading `.apiKey` injects the JSON object and breaks the rendered manifest.
+      // This only resolves for a credential that holds the key INLINE. One created
+      // with `secretRef` leaves .value empty, so kongApiKey stays "" and the error
+      // below fires -- a safe failure, but the cause is the credential shape, not
+      // a missing credential.
       const r = await $`kubectl get aigatewayconsumercredential loan-strands-apikey -n kong -o jsonpath={.spec.apiSpec.apiKey.value}`;
       kongApiKey = r.stdout.trim();
     } catch {
@@ -179,7 +183,8 @@ export async function install() {
       "ERROR: no Kong API key for the /loan-strands route.\n" +
         "     Expected the AIGatewayConsumerCredential 'loan-strands-apikey' in namespace 'kong'\n" +
         "     (created in Module B2 'Kong AI Gateway — Bedrock Route & Auth'),\n" +
-        "     or LOAN_STRANDS_KONG_KEY set in the environment."
+        "     with the key held inline -- a credential using `secretRef` reads back empty here.\n" +
+        "     Set LOAN_STRANDS_KONG_KEY in the environment to supply it directly."
     );
     process.exit(1);
   }

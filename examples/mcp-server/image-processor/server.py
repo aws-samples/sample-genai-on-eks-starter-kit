@@ -72,8 +72,7 @@ def _converse_text(message: dict) -> str:
 
 
 def _kong_vision(system_prompt: str, user_prompt: str, base64_image: str,
-                 max_tokens: int = 8000, temperature: float | None = None,
-                 image_format: str = "jpeg") -> str:
+                 max_tokens: int = 8000, temperature: float | None = None) -> str:
     """Call Bedrock's Converse API THROUGH Kong (native pass-through, formats: bedrock).
 
     The image is sent as a native Bedrock `image` content block (base64 bytes),
@@ -88,8 +87,10 @@ def _kong_vision(system_prompt: str, user_prompt: str, base64_image: str,
     Extraction and validation want deterministic output anyway, which the model
     default already gives.
 
-    `image_format` must match the bytes produced by
-    `utils.encode_image_from_bytes`, which re-encodes every upload as JPEG.
+    The image block is declared `jpeg` because `utils.encode_image_from_bytes`
+    re-encodes every upload as JPEG regardless of what was uploaded. The format
+    is not a parameter: a caller who passed anything else would mislabel those
+    same JPEG bytes.
     """
     if not KONG_VISION_URL:
         raise RuntimeError("KONG_VISION_URL is not set")
@@ -102,7 +103,7 @@ def _kong_vision(system_prompt: str, user_prompt: str, base64_image: str,
             "role": "user",
             "content": [
                 {"text": user_prompt},
-                {"image": {"format": image_format, "source": {"bytes": base64_image}}},
+                {"image": {"format": "jpeg", "source": {"bytes": base64_image}}},
             ],
         }],
         "inferenceConfig": inference_config,
@@ -116,17 +117,33 @@ def _kong_vision(system_prompt: str, user_prompt: str, base64_image: str,
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.loads(resp.read())
     except urllib.error.HTTPError as exc:
-        # Surface the gateway/Bedrock message. Without this the caller only sees
-        # "HTTP Error 400: Bad Request", which hides the actual cause.
+        # Log the gateway/Bedrock body so the cause is diagnosable server-side --
+        # without it the only trace is "HTTP Error 400: Bad Request". It must NOT
+        # travel back to the caller: both tool handlers return str(e) in their
+        # JSON result, and an upstream body can carry request ids or role detail.
         detail = ""
         try:
             detail = exc.read().decode("utf-8", "replace")[:500]
         except Exception:  # pragma: no cover - best effort only
             pass
+        logger.error(
+            "Kong vision call failed: HTTP %s %s -- upstream body: %s",
+            exc.code, exc.reason, detail or "<unavailable>",
+        )
         raise RuntimeError(
             f"Kong vision call failed: HTTP {exc.code} {exc.reason}"
-            + (f" -- {detail}" if detail else "")
         ) from exc
+    # stopReason is a sibling of output in the Converse response, so it is only
+    # visible here. "max_tokens" means the text below is truncated: extraction
+    # then yields unparseable JSON and validation a cut-off verdict. Warn rather
+    # than raise -- a truncated verdict is still usable, and the log is what
+    # turns a later JSON error into an obvious cause.
+    stop_reason = data.get("stopReason")
+    if stop_reason == "max_tokens":
+        logger.warning(
+            "Bedrock stopped at maxTokens=%s; the returned text is truncated. "
+            "Raise max_tokens if the caller fails to parse it.", max_tokens,
+        )
     return _converse_text(data.get("output", {}).get("message", {}))
 
 
