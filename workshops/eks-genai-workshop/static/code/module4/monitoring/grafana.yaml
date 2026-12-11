@@ -87,10 +87,7 @@ spec:
             - name: GF_SECURITY_ADMIN_PASSWORD
               valueFrom:
                 secretKeyRef: { name: grafana-admin, key: admin-password }
-            # NOTE: no GF_SERVER_ROOT_URL / SERVE_FROM_SUB_PATH here. Access Grafana via the
-            # Code Editor's built-in port forwarding — open http://localhost:3000 (VS Code
-            # intercepts localhost:3000 and proxies it). Do NOT use the CloudFront /ports/3000/
-            # path for Grafana; that sub-path mode makes Grafana redirect to localhost and fail.
+            # No GF_SERVER_ROOT_URL here: the lab reaches Grafana through its HTTP API on a port-forward.
           volumeMounts:
             - name: datasources
               mountPath: /etc/grafana/provisioning/datasources

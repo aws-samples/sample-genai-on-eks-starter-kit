@@ -67,9 +67,10 @@ EVAL_SET = [
     },
     {
         "question": "What DTI ratio disqualifies an applicant from auto-approval?",
-        "reference": "A debt-to-income ratio above 43% exceeds policy and prohibits "
-                     "auto-approval; such applications are declined unless documented "
-                     "compensating factors exist.",
+        "reference": "Auto-approval requires a debt-to-income ratio of 36% or lower. "
+                     "A DTI of 37% to 43% goes to manual review. Above 43% exceeds policy "
+                     "and prohibits auto-approval; such applications are declined unless "
+                     "documented compensating factors exist.",
     },
     {
         "question": "What are the loan amount limits for a personal loan?",
