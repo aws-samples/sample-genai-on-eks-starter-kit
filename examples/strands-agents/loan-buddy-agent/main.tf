@@ -27,7 +27,7 @@ locals {
 # then pulled at deploy time — matching the calculator-agent / calculator examples.
 # This terraform now only provisions the S3 Pod Identity the agent needs.
 
-# The Strands Loan Buddy agent reaches Bedrock THROUGH Kong (ai-proxy), so it
+# The Strands Loan Buddy agent reaches Bedrock THROUGH Kong AI Gateway, so it
 # does NOT need Bedrock IAM. It DOES need S3 (to store/read the uploaded loan
 # application image, same as the default LangChain agent).
 module "pod_identity" {

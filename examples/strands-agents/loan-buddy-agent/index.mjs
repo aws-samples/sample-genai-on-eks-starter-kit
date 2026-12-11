@@ -42,16 +42,16 @@ async function preflightOrExit() {
 
   // 1. Kong proxy service in the `kong` namespace (created by the workshop's Kong
   //    Operator install — the starter kit's own `ai-gateway/kong` component does not
-  //    create a service named `proxy1`).
+  //    publish a Service named `kong-aws-dp-ingress`).
   let kongOk = false;
   try {
-    await $`kubectl get svc -n kong proxy1`.quiet();
+    await $`kubectl get svc -n kong kong-aws-dp-ingress`.quiet();
     kongOk = true;
   } catch {
     problems.push(
-      "Kong proxy service 'proxy1' not found in namespace 'kong'.\n" +
+      "Kong AI Gateway service 'kong-aws-dp-ingress' not found in namespace 'kong'.\n" +
         "     The Kong AI Gateway (DataPlane + /loan-strands route) is provisioned by the workshop's\n" +
-        "     alternative-stack track (Kong Operator 2.x + KongService/KongRoute/KongPlugin CRDs)."
+        "     alternative-stack track (Kong Operator 2.x + AIGatewayModel/AIGatewayModelProvider CRDs)."
     );
   }
 
@@ -91,8 +91,8 @@ async function preflightOrExit() {
 
 export async function install() {
   // --- Preflight: WORKSHOP COMPANION guard ---------------------------------
-  // This example depends on the Kong AI Gateway `/loan-strands` route (KongService/
-  // KongRoute/KongPlugin/KongConsumer + ai-proxy -> Bedrock) that the EKS Agentic AI
+  // This example depends on the Kong AI Gateway `/loan-strands` model
+  // (AIGatewayModel + AIGatewayModelProvider + AIGatewayConsumer -> Bedrock) that the EKS Agentic AI
   // workshop's alternative-stack track provisions. The starter kit does NOT create
   // that route, so a standalone user would otherwise fail deep inside the multi-arch
   // build/deploy with a confusing error. Check the prerequisites FIRST and, if they
@@ -120,7 +120,11 @@ export async function install() {
   //    is no reason for this traffic to leave it -- and Kong's proxy carries an
   //    AWS credential (Bedrock via Pod Identity), so it must not be published.
   //    This also matches how the image-processor MCP reaches Kong's /vision route.
-  const KONG_BASE_URL = process.env.KONG_BASE_URL || "http://proxy1.kong.svc.cluster.local/loan-strands";
+  // Port 8000 is required: the AI Gateway data plane Service exposes 8000/8443,
+  // never 80, so omitting the port makes every agent call fail to connect.
+  const KONG_BASE_URL =
+    process.env.KONG_BASE_URL ||
+    "http://kong-aws-dp-ingress.kong.svc.cluster.local:8000/loan-strands";
 
   // 5. S3 bucket for image storage. Reuse THIS cluster's langfuse bucket.
   //    Match on the cluster name (e.g. genai-on-eks-v2-bucket-langfuse-...) so we don't
@@ -156,13 +160,19 @@ export async function install() {
   }
 
   // 6b. Kong consumer API key for the /loan-strands route.
-  //     Read the LIVE key from the KongCredentialAPIKey the workshop created
+  //     Read the LIVE key from the AIGatewayConsumerCredential the workshop created
   //     rather than carrying a default in this repo: a default here is a shared
   //     credential, and a stale value silently 401s at the gateway.
   let kongApiKey = process.env.LOAN_STRANDS_KONG_KEY || "";
   if (!kongApiKey) {
     try {
-      const r = await $`kubectl get kongcredentialapikeys loan-strands-apikey -n kong -o jsonpath={.spec.key}`;
+      // apiKey is a {type, value} object, so the jsonpath must end in .value --
+      // reading `.apiKey` injects the JSON object and breaks the rendered manifest.
+      // This only resolves for a credential that holds the key INLINE. One created
+      // with `secretRef` leaves .value empty, so kongApiKey stays "" and the error
+      // below fires -- a safe failure, but the cause is the credential shape, not
+      // a missing credential.
+      const r = await $`kubectl get aigatewayconsumercredential loan-strands-apikey -n kong -o jsonpath={.spec.apiSpec.apiKey.value}`;
       kongApiKey = r.stdout.trim();
     } catch {
       /* fall through to the error below */
@@ -171,9 +181,10 @@ export async function install() {
   if (!kongApiKey) {
     console.error(
       "ERROR: no Kong API key for the /loan-strands route.\n" +
-        "     Expected the KongCredentialAPIKey 'loan-strands-apikey' in namespace 'kong'\n" +
+        "     Expected the AIGatewayConsumerCredential 'loan-strands-apikey' in namespace 'kong'\n" +
         "     (created in Module B2 'Kong AI Gateway — Bedrock Route & Auth'),\n" +
-        "     or LOAN_STRANDS_KONG_KEY set in the environment."
+        "     with the key held inline -- a credential using `secretRef` reads back empty here.\n" +
+        "     Set LOAN_STRANDS_KONG_KEY in the environment to supply it directly."
     );
     process.exit(1);
   }
@@ -188,7 +199,10 @@ export async function install() {
     IMAGE: IMAGE_URL,
     KONG_BASE_URL,
     KONG_API_KEY: kongApiKey,
-    KONG_MODEL_ID: envCfg.KONG_MODEL_ID || "openai/global.anthropic.claude-sonnet-5-5",
+    // The AIGatewayModel NAME. litellm sends the part after "openai/" as the
+    // request body `model`, which is what the model's route selector matches.
+    // A Bedrock model id here matches no target -> HTTP 503 "name resolution failed".
+    KONG_MODEL_ID: envCfg.KONG_MODEL_ID || "openai/loan-strands",
     // MCP servers are deployed by the default Loan Buddy (Module 3) in the `workshop`
     // namespace on port 8000. Reference them cross-namespace via their FQDN.
     MCP_IMAGE_PROCESSOR: "http://mcp-image-processor.workshop:8000",
@@ -211,7 +225,7 @@ export async function install() {
 
   console.log(
     `\nLoan Buddy (Strands) deployed to namespace 'strands-agents'.` +
-      `\n  LLM:   ${KONG_BASE_URL} (Kong ai-proxy -> Bedrock)` +
+      `\n  LLM:   ${KONG_BASE_URL} (Kong AI Gateway -> Bedrock)` +
       `\n  Arize: ${arizeEnabled ? "enabled (project loan-strands)" : "DISABLED"}` +
       `\n  S3:    ${s3Bucket || "(unset - set S3_BUCKET_NAME)"}`
   );

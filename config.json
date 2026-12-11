@@ -126,7 +126,7 @@
       },
       "loan-buddy-agent": {
         "env": {
-          "KONG_MODEL_ID": "openai/global.anthropic.claude-sonnet-5-5",
+          "KONG_MODEL_ID": "openai/loan-strands",
           "ARIZE_PROJECT_NAME": "loan-strands"
         }
       }
