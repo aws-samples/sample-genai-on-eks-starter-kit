@@ -135,7 +135,7 @@ def _kong_vision(system_prompt: str, user_prompt: str, base64_image: str,
         ) from exc
     # stopReason is a sibling of output in the Converse response, so it is only
     # visible here. "max_tokens" means the text below is truncated: extraction
-    # then yields unparseable JSON and validation a cut-off verdict. Warn rather
+    # then yields unparsable JSON and validation a cut-off verdict. Warn rather
     # than raise -- a truncated verdict is still usable, and the log is what
     # turns a later JSON error into an obvious cause.
     stop_reason = data.get("stopReason")
